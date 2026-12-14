@@ -18,7 +18,7 @@ For each keyword it runs four searches:
 It then:
 
 1. drops listings whose title, employer or (for USAJobs) location matches your exclusion lists;
-2. removes duplicates that share the same title and employer;
+2. removes duplicates that share the same title and employer, keeping the copy with the higher score;
 3. flags listings that appear to need an active security clearance, look contingent on a contract award, or sit in a place you listed as unwanted;
 4. scores every listing against your keyword weights;
 5. sorts unflagged listings first, highest score first, and writes the CSV.
@@ -90,6 +90,12 @@ python job_scraper.py --query "office manager" --limit 1
 While it runs, each request prints one status line with the source label, the
 HTTP status code and the number of rows returned.
 
+### When something goes wrong
+
+- **Bad credentials.** A 401 or 403 from either API stops the run at once with one line naming the source. Check your `.env` values.
+- **Rate limits and server errors.** Requests retry up to three times with a growing pause, and respect a `Retry-After` header when the API sends one. If a search still fails, it stops paging that keyword and the run moves on to the next one.
+- **Network errors.** Only the exception class name is printed, because the message can contain a URL with your key in it.
+
 ### Where the credentials come from
 
 - A variable **already set in your environment wins** over the same variable in the env file. The file only fills in what is not already set.
@@ -115,6 +121,9 @@ matched, it contains only the header row.
 | `excluded_location`         | `True` if the location matches `exclude.locations`                               |
 | `url`                       | Link to the listing                                                              |
 | `description_snippet`       | First 300 characters of the description                                          |
+
+Any cell that starts with `=`, `+`, `-` or `@` is written with a leading `'`, so
+a listing title cannot run as a formula when you open the CSV in a spreadsheet.
 
 Rows are sorted so that listings with neither `active_clearance_required` nor
 `excluded_location` set come first, and by `relevance_score` descending within
@@ -143,6 +152,21 @@ looks right to you.
 - `exclude.locations` — the listing is kept, but `excluded_location` is set and it sorts to the bottom.
 
 All matching is by lower-case substring.
+
+## Tests
+
+The tests use a fake HTTP session, so they need no API keys and no network.
+
+```
+pip install -r requirements-dev.txt
+pytest
+```
+
+They cover the flag patterns, scoring, exclusions, de-duplication, config
+validation, the credential checks, each of the four searches (including 401,
+429, server-error, bad-JSON and network-failure handling), the CSV output and
+the command-line flags. GitHub Actions runs them on every pull request under
+Python 3.9 and 3.12.
 
 ## Adzuna attribution
 

@@ -19,6 +19,8 @@ from datetime import datetime
 import requests
 import yaml
 from dotenv import load_dotenv
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # -- CREDENTIALS --------------------------------------------------------------
 REQUIRED_ENV_VARS = [
@@ -36,11 +38,12 @@ USAJOBS_URL = "https://data.usajobs.gov/api/search"
 CLEARANCE_FLAGS = [
     "active secret clearance",
     "active ts/sci",
-    "must possess.*clearance",
-    "current.*secret clearance",
-    "active.*top secret",
+    r"must (?:possess|hold|have)\b[^.]{0,80}clearance",
+    r"current\b[^.]{0,40}secret clearance",
+    r"active\b[^.]{0,40}top secret",
     "clearance will not be sponsored",
     "no clearance sponsorship",
+    r"(?:secret|ts/sci|top secret) clearance (?:is )?required",
 ]
 
 # Phrases that signal a contingent role
@@ -55,6 +58,10 @@ CSV_FIELDS = [
     "active_clearance_required", "contingent", "excluded_location",
     "url", "description_snippet",
 ]
+
+REQUEST_TIMEOUT = 10  # seconds
+AUTH_FAILURE_CODES = (401, 403)
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 def fail(message):
@@ -262,14 +269,27 @@ def flag_location(location, cfg):
 
 
 def dedupe(jobs):
-    seen = set()
-    unique = []
+    """Collapse listings that share a title and employer, keeping the best score.
+
+    A tie keeps the first copy seen, and the first-seen order is preserved.
+    """
+    best = {}
+    order = []
     for job in jobs:
         key = (job["title"].lower().strip(), job["company"].lower().strip())
-        if key not in seen:
-            seen.add(key)
-            unique.append(job)
-    return unique
+        if key not in best:
+            best[key] = job
+            order.append(key)
+        elif job["relevance_score"] > best[key]["relevance_score"]:
+            best[key] = job
+    return [best[key] for key in order]
+
+
+def csv_safe(value):
+    """Keep spreadsheet apps from running a cell that begins like a formula."""
+    if isinstance(value, str) and value.startswith(FORMULA_PREFIXES):
+        return "'" + value
+    return value
 
 
 def print_status(label, status_code, rows):
@@ -295,11 +315,14 @@ def adzuna_salary(job):
 
 
 def usajobs_salary(pos):
-    salary_range = pos.get("PositionRemuneration", [{}])
-    sal_min = salary_range[0].get("MinimumRange", "") if salary_range else ""
-    sal_max = salary_range[0].get("MaximumRange", "") if salary_range else ""
-    if sal_min and sal_max:
-        return f"${float(sal_min):,.0f} - ${float(sal_max):,.0f}"
+    salary_range = pos.get("PositionRemuneration") or [{}]
+    sal_min = salary_range[0].get("MinimumRange", "")
+    sal_max = salary_range[0].get("MaximumRange", "")
+    try:
+        if sal_min and sal_max:
+            return f"${float(sal_min):,.0f} - ${float(sal_max):,.0f}"
+    except (TypeError, ValueError):
+        pass
     return ""
 
 
@@ -311,13 +334,75 @@ def usajobs_headers(creds):
     }
 
 
+# -- HTTP ---------------------------------------------------------------------
+def make_session():
+    """One shared session that retries rate limits and server errors politely."""
+    retry = Retry(
+        total=3,
+        backoff_factor=1.0,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=("GET",),
+        respect_retry_after_header=True,
+        raise_on_status=False,
+    )
+    session = requests.Session()
+    session.mount("https://", HTTPAdapter(max_retries=retry))
+    return session
+
+
+def get_json(session, url, label, **kwargs):
+    """GET one page and return its JSON, or None when this search should stop.
+
+    Bad credentials (401 or 403) end the whole run with one clear message
+    instead of repeating the same failing request for every keyword and page.
+    """
+    try:
+        r = session.get(url, timeout=REQUEST_TIMEOUT, **kwargs)
+    except requests.RequestException as exc:
+        print_request_error(label, exc)
+        return None
+    if r.status_code in AUTH_FAILURE_CODES:
+        fail(f"{label} rejected the credentials (HTTP {r.status_code}); check your env file")
+    if r.status_code != 200:
+        print_status(label, r.status_code, 0)
+        return None
+    try:
+        return r.json()
+    except ValueError as exc:
+        print_request_error(label, exc)
+        return None
+
+
 # -- ADZUNA -------------------------------------------------------------------
-def fetch_adzuna(keyword, pages, cfg, creds):
+def adzuna_job(j, label, cfg, remote):
+    """Turn one Adzuna result into a job row, or None if it should be skipped."""
+    description = clean(j.get("description", ""))
+    location = clean((j.get("location") or {}).get("display_name", ""))
+    if remote and "remote" not in (location + " " + description).lower():
+        return None
+    title = clean(j.get("title", ""))
+    company = clean((j.get("company") or {}).get("display_name", ""))
+    return {
+        "source": label,
+        "title": title,
+        "company": company,
+        "location": (location or "Remote") if remote else location,
+        "salary": adzuna_salary(j),
+        "url": clean(j.get("redirect_url", "")),
+        "active_clearance_required": flag_clearance(title + " " + description),
+        "contingent": flag_contingent(description),
+        "excluded_location": False if remote else flag_location(location, cfg),
+        "relevance_score": score_relevance(title, description, cfg),
+        "description_snippet": description[:300],
+    }
+
+
+def fetch_adzuna(keyword, pages, cfg, creds, session=None):
     """Search Adzuna within the configured radius of the configured place."""
     label = "Adzuna (Local)"
+    session = session or make_session()
     jobs = []
     for page in range(1, pages + 1):
-        url = ADZUNA_URL.format(page=page)
         params = {
             "app_id": creds["ADZUNA_APP_ID"],
             "app_key": creds["ADZUNA_APP_KEY"],
@@ -328,46 +413,23 @@ def fetch_adzuna(keyword, pages, cfg, creds):
             "salary_min": cfg["min_salary"],
             "content-type": "application/json",
         }
-        try:
-            r = requests.get(url, params=params, timeout=10)
-            if r.status_code != 200:
-                print_status(label, r.status_code, 0)
-                continue
-            data = r.json()
-            results = data.get("results", [])
-            print_status(label, r.status_code, len(results))
-            if not results:
-                break
-            for j in results:
-                description = clean(j.get("description", ""))
-                location = clean(j.get("location", {}).get("display_name", ""))
-                title = clean(j.get("title", ""))
-                company = clean(j.get("company", {}).get("display_name", ""))
-                url_link = clean(j.get("redirect_url", ""))
-                jobs.append({
-                    "source": label,
-                    "title": title,
-                    "company": company,
-                    "location": location,
-                    "salary": adzuna_salary(j),
-                    "url": url_link,
-                    "active_clearance_required": flag_clearance(title + " " + description),
-                    "contingent": flag_contingent(description),
-                    "excluded_location": flag_location(location, cfg),
-                    "relevance_score": score_relevance(title, description, cfg),
-                    "description_snippet": description[:300],
-                })
-        except Exception as e:
-            print_request_error(label, e)
+        data = get_json(session, ADZUNA_URL.format(page=page), label, params=params)
+        if data is None:
+            break
+        results = data.get("results", [])
+        print_status(label, 200, len(results))
+        if not results:
+            break
+        jobs.extend(adzuna_job(j, label, cfg, remote=False) for j in results)
     return jobs
 
 
-def fetch_adzuna_remote(keyword, pages, cfg, creds):
+def fetch_adzuna_remote(keyword, pages, cfg, creds, session=None):
     """Search Adzuna nationally for remote roles, with no location filter."""
     label = "Adzuna (Remote)"
+    session = session or make_session()
     jobs = []
     for page in range(1, pages + 1):
-        url = ADZUNA_URL.format(page=page)
         params = {
             "app_id": creds["ADZUNA_APP_ID"],
             "app_key": creds["ADZUNA_APP_KEY"],
@@ -376,146 +438,86 @@ def fetch_adzuna_remote(keyword, pages, cfg, creds):
             "salary_min": cfg["min_salary"],
             "content-type": "application/json",
         }
-        try:
-            r = requests.get(url, params=params, timeout=10)
-            if r.status_code != 200:
-                print_status(label, r.status_code, 0)
-                continue
-            data = r.json()
-            results = data.get("results", [])
-            print_status(label, r.status_code, len(results))
-            if not results:
-                break
-            for j in results:
-                description = clean(j.get("description", ""))
-                location = clean(j.get("location", {}).get("display_name", ""))
-                combined = (location + " " + description).lower()
-                # Skip if remote is not mentioned at all
-                if "remote" not in combined:
-                    continue
-                title = clean(j.get("title", ""))
-                company = clean(j.get("company", {}).get("display_name", ""))
-                url_link = clean(j.get("redirect_url", ""))
-                jobs.append({
-                    "source": label,
-                    "title": title,
-                    "company": company,
-                    "location": location if location else "Remote",
-                    "salary": adzuna_salary(j),
-                    "url": url_link,
-                    "active_clearance_required": flag_clearance(title + " " + description),
-                    "contingent": flag_contingent(description),
-                    "excluded_location": False,
-                    "relevance_score": score_relevance(title, description, cfg),
-                    "description_snippet": description[:300],
-                })
-        except Exception as e:
-            print_request_error(label, e)
+        data = get_json(session, ADZUNA_URL.format(page=page), label, params=params)
+        if data is None:
+            break
+        results = data.get("results", [])
+        print_status(label, 200, len(results))
+        if not results:
+            break
+        for j in results:
+            job = adzuna_job(j, label, cfg, remote=True)
+            if job:
+                jobs.append(job)
     return jobs
 
 
 # -- USAJOBS ------------------------------------------------------------------
-def fetch_usajobs(keyword, pages, cfg, creds):
+def usajobs_job(item, label, cfg, remote):
+    """Turn one USAJobs search item into a job row."""
+    pos = item.get("MatchedObjectDescriptor") or {}
+    title = clean(pos.get("PositionTitle", ""))
+    company = clean(pos.get("OrganizationName", ""))
+    if remote:
+        location = "Remote"
+    else:
+        location_list = pos.get("PositionLocation") or []
+        location = clean(location_list[0].get("LocationName", "") if location_list else "")
+    qualifications = clean(pos.get("QualificationSummary", ""))
+    details = (pos.get("UserArea") or {}).get("Details") or {}
+    description = clean(details.get("JobSummary", ""))
+    full_text = title + " " + qualifications + " " + description
+    return {
+        "source": label,
+        "title": title,
+        "company": company,
+        "location": location,
+        "salary": usajobs_salary(pos),
+        "url": clean(pos.get("PositionURI", "")),
+        "active_clearance_required": flag_clearance(full_text),
+        "contingent": flag_contingent(full_text),
+        "excluded_location": False if remote else flag_location(location, cfg),
+        "relevance_score": score_relevance(title, qualifications or description, cfg),
+        "description_snippet": (qualifications or description)[:300],
+    }
+
+
+def _fetch_usajobs_pages(label, keyword, pages, cfg, creds, session, remote):
+    session = session or make_session()
+    headers = usajobs_headers(creds)
+    jobs = []
+    for page in range(1, pages + 1):
+        params = {
+            "Keyword": keyword,
+            "ResultsPerPage": 25,
+            "Page": page,
+            "RemunerationMinimumAmount": cfg["min_salary"],
+            "Fields": "min",
+        }
+        if remote:
+            params["RemoteIndicator"] = "True"
+        else:
+            params["LocationName"] = cfg["usajobs_location_name"]
+            params["Radius"] = cfg["radius_miles"]
+        data = get_json(session, USAJOBS_URL, label, headers=headers, params=params)
+        if data is None:
+            break
+        items = (data.get("SearchResult") or {}).get("SearchResultItems", [])
+        print_status(label, 200, len(items))
+        if not items:
+            break
+        jobs.extend(usajobs_job(item, label, cfg, remote) for item in items)
+    return jobs
+
+
+def fetch_usajobs(keyword, pages, cfg, creds, session=None):
     """Search USAJobs within the configured radius of the configured place."""
-    label = "USAJobs"
-    jobs = []
-    headers = usajobs_headers(creds)
-    for page in range(1, pages + 1):
-        params = {
-            "Keyword": keyword,
-            "LocationName": cfg["usajobs_location_name"],
-            "Radius": cfg["radius_miles"],
-            "ResultsPerPage": 25,
-            "Page": page,
-            "RemunerationMinimumAmount": cfg["min_salary"],
-            "Fields": "min",
-        }
-        try:
-            r = requests.get(USAJOBS_URL, headers=headers, params=params, timeout=10)
-            if r.status_code != 200:
-                print_status(label, r.status_code, 0)
-                continue
-            data = r.json()
-            items = data.get("SearchResult", {}).get("SearchResultItems", [])
-            print_status(label, r.status_code, len(items))
-            if not items:
-                break
-            for item in items:
-                pos = item.get("MatchedObjectDescriptor", {})
-                title = clean(pos.get("PositionTitle", ""))
-                company = clean(pos.get("OrganizationName", ""))
-                location_list = pos.get("PositionLocation", [])
-                location = clean(location_list[0].get("LocationName", "") if location_list else "")
-                url_link = clean(pos.get("PositionURI", ""))
-                qualifications = clean(pos.get("QualificationSummary", ""))
-                description = clean(pos.get("UserArea", {}).get("Details", {}).get("JobSummary", ""))
-                full_text = title + " " + qualifications + " " + description
-                jobs.append({
-                    "source": label,
-                    "title": title,
-                    "company": company,
-                    "location": location,
-                    "salary": usajobs_salary(pos),
-                    "url": url_link,
-                    "active_clearance_required": flag_clearance(full_text),
-                    "contingent": flag_contingent(full_text),
-                    "excluded_location": flag_location(location, cfg),
-                    "relevance_score": score_relevance(title, qualifications or description, cfg),
-                    "description_snippet": (qualifications or description)[:300],
-                })
-        except Exception as e:
-            print_request_error(label, e)
-    return jobs
+    return _fetch_usajobs_pages("USAJobs", keyword, pages, cfg, creds, session, remote=False)
 
 
-def fetch_usajobs_remote(keyword, pages, cfg, creds):
+def fetch_usajobs_remote(keyword, pages, cfg, creds, session=None):
     """Search USAJobs nationally for positions marked as remote."""
-    label = "USAJobs (Remote)"
-    jobs = []
-    headers = usajobs_headers(creds)
-    for page in range(1, pages + 1):
-        params = {
-            "Keyword": keyword,
-            "RemoteIndicator": "True",
-            "ResultsPerPage": 25,
-            "Page": page,
-            "RemunerationMinimumAmount": cfg["min_salary"],
-            "Fields": "min",
-        }
-        try:
-            r = requests.get(USAJOBS_URL, headers=headers, params=params, timeout=10)
-            if r.status_code != 200:
-                print_status(label, r.status_code, 0)
-                continue
-            data = r.json()
-            items = data.get("SearchResult", {}).get("SearchResultItems", [])
-            print_status(label, r.status_code, len(items))
-            if not items:
-                break
-            for item in items:
-                pos = item.get("MatchedObjectDescriptor", {})
-                title = clean(pos.get("PositionTitle", ""))
-                company = clean(pos.get("OrganizationName", ""))
-                url_link = clean(pos.get("PositionURI", ""))
-                qualifications = clean(pos.get("QualificationSummary", ""))
-                description = clean(pos.get("UserArea", {}).get("Details", {}).get("JobSummary", ""))
-                full_text = title + " " + qualifications + " " + description
-                jobs.append({
-                    "source": label,
-                    "title": title,
-                    "company": company,
-                    "location": "Remote",
-                    "salary": usajobs_salary(pos),
-                    "url": url_link,
-                    "active_clearance_required": flag_clearance(full_text),
-                    "contingent": flag_contingent(full_text),
-                    "excluded_location": False,
-                    "relevance_score": score_relevance(title, qualifications or description, cfg),
-                    "description_snippet": (qualifications or description)[:300],
-                })
-        except Exception as e:
-            print_request_error(label, e)
-    return jobs
+    return _fetch_usajobs_pages("USAJobs (Remote)", keyword, pages, cfg, creds, session, remote=True)
 
 
 # -- CLI ----------------------------------------------------------------------
@@ -562,6 +564,7 @@ def main(argv=None):
     load_env(args.env_file)
     creds = read_credentials()
     cfg = load_config(args.config)
+    session = make_session()
 
     output_dir = os.path.abspath(args.output_dir)
     try:
@@ -590,28 +593,28 @@ def main(argv=None):
     print("Fetching from Adzuna (local radius)...")
     for kw in adzuna_local:
         print(f"  Searching: {kw}")
-        results = fetch_adzuna(kw, pages_adzuna, cfg, creds)
+        results = fetch_adzuna(kw, pages_adzuna, cfg, creds, session)
         print(f"    Found {len(results)} results")
         all_jobs.extend(results)
 
     print("\nFetching from Adzuna (Remote nationwide)...")
     for kw in adzuna_remote:
         print(f"  Searching: {kw}")
-        results = fetch_adzuna_remote(kw, pages_adzuna, cfg, creds)
+        results = fetch_adzuna_remote(kw, pages_adzuna, cfg, creds, session)
         print(f"    Found {len(results)} remote results")
         all_jobs.extend(results)
 
     print("\nFetching from USAJobs (local radius)...")
     for kw in usajobs:
         print(f"  Searching: {kw}")
-        results = fetch_usajobs(kw, pages_usajobs, cfg, creds)
+        results = fetch_usajobs(kw, pages_usajobs, cfg, creds, session)
         print(f"    Found {len(results)} results")
         all_jobs.extend(results)
 
     print("\nFetching from USAJobs (Remote nationwide)...")
     for kw in usajobs:
         print(f"  Searching: {kw}")
-        results = fetch_usajobs_remote(kw, pages_usajobs, cfg, creds)
+        results = fetch_usajobs_remote(kw, pages_usajobs, cfg, creds, session)
         print(f"    Found {len(results)} remote results")
         all_jobs.extend(results)
 
@@ -638,7 +641,10 @@ def main(argv=None):
         with open(outfile, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
             writer.writeheader()
-            writer.writerows(all_jobs)
+            writer.writerows(
+                {key: csv_safe(value) for key, value in job.items()}
+                for job in all_jobs
+            )
     except OSError as e:
         fail(f"could not write CSV ({type(e).__name__}): {outfile}")
 
