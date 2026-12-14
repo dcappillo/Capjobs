@@ -6,3 +6,9 @@ logs/
 __pycache__/
 .venv/
 *.zip
+.pytest_cache/
+shortlist_*.csv
+dropped_*.csv
+*.bak
+*.bak_*
+.DS_Store
